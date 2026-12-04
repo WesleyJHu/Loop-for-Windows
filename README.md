@@ -35,9 +35,9 @@ go, and the window doesn't move until you release the trigger. Everything combin
 press ← three times to step through sizes, or press ] and then ← for the left half of the next display.
 Esc cancels. If you prefer the window to move on every key press, choose *Move instantly* in settings.
 
-**Cycling.** Press the same layout again to cycle its size: ½ → ⅓ → ⅔ → ½ (configurable). Halves cycle
-along their axis; corners and the centered corner size cycle their width. Moving or resizing the window
-yourself resets the cycle.
+**Cycling.** While holding the trigger, press the same layout again to cycle its size: ½ → ⅓ → ⅔ → ½
+(configurable). Halves cycle along their axis; corners and the centered corner size cycle their width.
+Every new press of the trigger starts over at the first size, so trigger + → always gives the right half.
 
 **Chords.** Arrows pressed within 60 ms of each other count as one chord (configurable). Keys also
 combine while held: press ← and then ↑ (keeping ← held) to go from the left half to the top-left corner.
@@ -62,8 +62,8 @@ cursor lights up the direction you've chosen, like macOS Loop's radial menu.
 **Undo.** Backspace takes back the last thing Loop did, to whichever window it did it to: a layout,
 a maximize or restore, a display move, or a minimize (the window comes back and gets focus again).
 Press it again to keep stepping back, up to 50 actions. It works right away, even in preview mode; if
-a preview is showing, Backspace discards that preview first. Size cycling picks up from where you
-undid to.
+a preview is showing, Backspace discards that preview first. While you keep holding the trigger, size
+cycling picks up from where you undid to.
 
 **Back to where it was.** To jump a window straight back to where it was before Loop first moved
 it, however many layouts you've tried since, bind a key to *Back to where it was before Loop* in
@@ -130,6 +130,7 @@ dotnet build
 dotnet test                              # unit tests (pure logic, no UI)
 dotnet run --project src/Loop.App        # start Loop (tray icon); add -- --settings to open settings
 .\tests\smoke\Invoke-SmokeTest.ps1       # end-to-end check against a real window (steals focus ~1 min)
+.\tests\gpu\Test-GpuFootprint.ps1       # checks Loop holds nothing on any GPU (see "Notes on hybrid graphics")
 .\installer\build.ps1                    # tests, self-contained publish, installer -> artifacts\
 ```
 
@@ -148,9 +149,10 @@ Environment variables:
 |---|---|
 | `src/Loop.Core` | Pure logic: key state machine, mouse-menu state machine, chords, layout math and gaps, size cycling, gesture and preview planning, display ordering, placement planning, easing and animation policy, settings and their JSON format. No Win32. |
 | `src/Loop.Platform` | Win32 interop: low-level keyboard and mouse hooks (on their own thread), input injection, window and monitor APIs, the window animator, startup registration, and the service that wires them together. |
-| `src/Loop.App` | WPF app: tray icon, preview overlay, direction indicator, settings window, single instance, Per-Monitor V2 DPI manifest. |
+| `src/Loop.App` | WPF app: tray icon, preview overlay and direction indicator (CPU-drawn layered windows), settings window (in its own short-lived process), single instance, Per-Monitor V2 DPI manifest. |
 | `tests/Loop.Core.Tests` | xUnit tests for everything in Core. |
 | `tests/smoke` | End-to-end smoke test using SendInput against a throwaway DPI-unaware window. |
+| `tests/gpu` | Checks the Loop process never holds a Direct3D device, a GPU driver or the D3D9 runtime. |
 | `installer` | Inno Setup script and the build script that publishes Loop and makes the installer. |
 | `tools` | The icon generator. |
 
@@ -189,3 +191,20 @@ on common resolutions.
 - [x] **Phase 8**: mouse radial menu (middle double-click or a side button; drag or click to choose,
   scroll to cycle sizes), acting on the window under the cursor. The mouse hook is only installed while
   a mouse trigger is set.
+
+## Notes on hybrid graphics
+
+Laptops with integrated and discrete GPUs (NVIDIA Advanced Optimus and similar) can move the built-in
+display from one GPU to the other while Windows runs. The driver refuses while a process holds Direct3D
+state on the GPU it is leaving, notably any Direct3D 9 app, and Windows lists those processes under
+"Applications blocking display mode change".
+
+WPF renders with Direct3D 9. Once a process shows a WPF window, d3d9.dll and the GPU vendor's driver
+stay loaded and a device stays open on the display's GPU until the process exits, even if the window is
+hidden or closed and even with software rendering. So Loop's long-running process never renders WPF:
+the preview and the direction indicator are drawn on the CPU (`ShapeRaster`) into layered windows
+(`LayeredWindow`), animated by a DWM-paced `FrameTicker` rather than WPF's clock, and the settings window
+runs in a separate process (`LoopForWindows.exe --settings-window <path>`) that exits when it closes.
+`tests\gpu\Test-GpuFootprint.ps1` drives Loop through all of these and fails if the Loop process ever
+loads a GPU driver or d3d9.dll, or opens a device on any GPU. It needs a real desktop and GPU, so it
+can't run in CI or a container.

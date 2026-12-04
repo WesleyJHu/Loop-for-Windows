@@ -16,10 +16,11 @@ public class GesturePlannerTests
 
     private PlannedAction? Activation(params WindowAction[] presses) => Activation(Floating, presses);
 
-    /// <summary>One trigger hold: Begin, a press per action (each a new gesture), Finish.</summary>
+    /// <summary>One trigger hold: a fresh cycle (as LoopService does on a trigger press), Begin, a press per action (each a new gesture), Finish.</summary>
     private PlannedAction? Activation(Rect window, params WindowAction[] presses)
     {
         var p = NewPlanner();
+        p.RestartCycle();
         p.Begin(Hwnd, window, maximized: false, Displays);
         foreach (var a in presses) p.Step(a, newGesture: true);
         var result = p.Finish();
@@ -53,26 +54,84 @@ public class GesturePlannerTests
     }
 
     [Fact]
-    public void CyclingContinuesAcrossActivations()
+    public void CyclingRestartsWithEachActivation()
     {
-        var first = Activation(WindowAction.LeftHalf)!.Value.Target;     // 1/2 applied
-        var second = Activation(first, WindowAction.LeftHalf)!.Value.Target; // next activation: 1/3
-        Assert.Equal(640, second.Width);
+        // Right, release, Right: the right half both times (not 1/3 the second time).
+        var first = Activation(WindowAction.RightHalf)!.Value.Target;
+        Assert.Equal(960, first.Width);
+        var second = Activation(first, WindowAction.RightHalf)!.Value.Target;
+        Assert.Equal(first, second);
     }
 
     [Fact]
-    public void Cancel_RestoresCycleState()
+    public void CyclingWithinOneActivation_StillCycles_ThenTheNextStartsOver()
+    {
+        var third = Activation(WindowAction.LeftHalf, WindowAction.LeftHalf)!.Value.Target;
+        Assert.Equal(640, third.Width);
+        Assert.Equal(960, Activation(third, WindowAction.LeftHalf)!.Value.Target.Width);
+    }
+
+    [Fact]
+    public void InstantMode_CyclesWhileHeld_AndStartsOverAfterRelease()
+    {
+        // Instant mode plans every key press as its own Begin/Step/Finish within one trigger hold.
+        PlannedAction Press(GesturePlanner p, Rect window, WindowAction action)
+        {
+            p.Begin(Hwnd, window, false, Displays);
+            p.Step(action, newGesture: true);
+            var r = p.Finish()!.Value;
+            p.ReportLanded(Hwnd, r, r.Target);
+            return r;
+        }
+
+        var p = NewPlanner();
+        p.RestartCycle();                                           // trigger pressed
+        var half = Press(p, Floating, WindowAction.RightHalf).Target;
+        var third = Press(p, half, WindowAction.RightHalf).Target;
+        Assert.Equal(new[] { 960, 640 }, new[] { half.Width, third.Width });
+
+        p.RestartCycle();                                           // released, pressed again
+        Assert.Equal(960, Press(p, third, WindowAction.RightHalf).Target.Width);
+    }
+
+    [Fact]
+    public void RestartedCycle_StillLetsAChordRefineTheFirstGesture()
+    {
+        var applied = Activation(WindowAction.LeftHalf)!.Value.Target;
+        var p = NewPlanner();
+        p.RestartCycle();
+        p.Begin(Hwnd, applied, false, Displays);
+        p.Step(WindowAction.LeftHalf, newGesture: true);
+        var corner = p.Step(WindowAction.TopLeft, newGesture: false)!.Value.Target; // Up joins the chord late
+        Assert.Equal(new Rect(0, 0, 960, 520), corner);
+    }
+
+    [Fact]
+    public void RestartedCycle_KeepsTheLayout_ForDisplayMoves()
+    {
+        // A left third stays a left third on the next display, even in a later activation.
+        var third = Activation(WindowAction.LeftHalf, WindowAction.LeftHalf)!.Value.Target;
+        var moved = Activation(third, WindowAction.NextDisplay)!.Value;
+        Assert.Equal(Lower, moved.Display);
+        Assert.Equal(new Rect(-348, 1080, 640, 1080), moved.Target);
+    }
+
+    [Fact]
+    public void Cancel_RestoresCycleState_AndTheNextPressStartsOver()
     {
         var applied = Activation(WindowAction.LeftHalf)!.Value.Target;   // window is at 1/2
 
         var p = NewPlanner();
+        p.RestartCycle();
         p.Begin(Hwnd, applied, false, Displays);
-        p.Step(WindowAction.LeftHalf, true);                              // preview 1/3...
-        p.Step(WindowAction.LeftHalf, true);                              // ...2/3
+        p.Step(WindowAction.LeftHalf, true);                              // preview 1/2...
+        p.Step(WindowAction.LeftHalf, true);                              // ...1/3
         p.Cancel();                                                       // Esc
 
-        // The window never moved, so the next press continues from 1/2 as if nothing happened.
-        Assert.Equal(640, Activation(applied, WindowAction.LeftHalf)!.Value.Target.Width);
+        Assert.Equal(new CycleTracker.Entry(WindowAction.LeftHalf, 0, applied), _session.Cycles.Current(Hwnd, applied));
+        // Still holding the trigger after Esc: the next press starts over too.
+        p.Begin(Hwnd, applied, false, Displays);
+        Assert.Equal(960, p.Step(WindowAction.LeftHalf, true)!.Value.Target.Width);
     }
 
     [Fact]

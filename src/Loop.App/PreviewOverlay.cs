@@ -1,9 +1,7 @@
 using System;
-using System.Diagnostics;
-using System.Windows;
-using System.Windows.Controls;
-using System.Windows.Media;
+using System.Runtime.InteropServices;
 using Loop.Core.Animation;
+using Loop.Core.Rendering;
 using Loop.Core.Settings;
 using Loop.Platform;
 using Rect = Loop.Core.Geometry.Rect;
@@ -14,45 +12,43 @@ namespace Loop.App;
 /// The translucent "the window will go here" rectangle. Fades in and out, and glides between
 /// targets while you cycle sizes or build a chord.
 ///
-/// The overlay window covers the whole display and stays put; only the rectangle inside it moves.
-/// Resizing a transparent WPF window every frame is slow and re-entrant (WPF renders, and fires the
-/// next frame, inside the resize call), which would starve the UI thread. Moving an element inside
-/// the window is cheap. The window itself moves only when the preview switches displays.
+/// The overlay window is exactly the rectangle: each frame moves, resizes and repaints it in one
+/// UpdateLayeredWindow call (see <see cref="LayeredWindow"/>), so it never shows a half-updated frame.
 /// </summary>
 internal sealed class PreviewOverlay : IPreviewOverlay
 {
-    private const int Inset = 4; // physical px, so the preview sits just inside the target
+    private const int Inset = 4;              // physical px, so the preview sits just inside the target
+    private const double CornerRadius = 10;   // DIPs
+    private const double BorderWidth = 2;     // DIPs
 
-    private readonly ClickThroughWindow _window;
-    private readonly Border _border;
-    private readonly Stopwatch _clock = new();
+    private readonly LayeredWindow _window;
+    private readonly FrameTicker _ticker;
     private AnimationOptions _animation = AnimationOptions.None;
-    private Rect? _display;   // physical bounds the overlay window covers
+    private Rgba _fill, _stroke;
+    private Rect? _display;    // the display the preview is on
     private double _scale = 1; // physical px per DIP on that display
-    private Rect? _current;   // where the rectangle is drawn now (physical)
+    private Rect? _current;    // where the rectangle is drawn now (physical)
     private Rect _from, _to;
+    private TimeSpan _glideStart;
+    private int _glideGeneration;
     private bool _gliding;
 
-    public PreviewOverlay(string colorHex)
+    public PreviewOverlay(string colorHex, FrameTicker ticker)
     {
-        _border = new Border { CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(2) };
-        var canvas = new Canvas();
-        canvas.Children.Add(_border);
-        _window = new ClickThroughWindow("Loop preview", canvas);
+        _ticker = ticker;
+        _window = new LayeredWindow("Loop preview", ticker);
         SetColor(colorHex);
     }
 
     public void SetColor(string colorHex)
     {
         if (!LoopSettings.TryParseColor(colorHex, out var c)) return;
-        _border.Background = new SolidColorBrush(Color.FromArgb(0x40, c.R, c.G, c.B));
-        _border.BorderBrush = new SolidColorBrush(Color.FromArgb(0xD0, c.R, c.G, c.B));
+        _fill = new Rgba(c.R, c.G, c.B, 0x40);
+        _stroke = new Rgba(c.R, c.G, c.B, 0xD0);
+        if (_current is { } r && _window.IsVisible) Draw(r);
     }
 
     public void SetAnimation(AnimationOptions options) => _animation = options;
-
-    /// <inheritdoc cref="ClickThroughWindow.Prewarm"/>
-    public void Prewarm() => _window.Prewarm();
 
     public void Show(Rect bounds, Rect displayBounds, bool animate)
     {
@@ -63,12 +59,11 @@ internal sealed class PreviewOverlay : IPreviewOverlay
 
         if (_display != displayBounds)
         {
-            // Another display (or the first time): cover it, and jump there rather than glide.
-            _window.EnsureShown(startTransparent: animate && appearing);
-            _window.SetBounds(displayBounds);
+            // Another display (or the first time): jump there rather than glide.
             _display = displayBounds;
-            _scale = _window.Scale;
+            _scale = ScaleOf(displayBounds);
             Jump(r);
+            _window.EnsureShown(startTransparent: animate && appearing);
             _window.Fade(1, fade);
             return;
         }
@@ -91,11 +86,12 @@ internal sealed class PreviewOverlay : IPreviewOverlay
         // Already showing: glide from wherever it is now (even mid-glide) to the new target.
         _from = _current!.Value;
         _to = r;
-        _clock.Restart();
+        _glideStart = _ticker.Now;
         if (!_gliding)
         {
             _gliding = true;
-            CompositionTarget.Rendering += OnRendering;
+            var generation = ++_glideGeneration;
+            _ticker.Add(now => generation == _glideGeneration && OnFrame(now));
         }
     }
 
@@ -113,7 +109,7 @@ internal sealed class PreviewOverlay : IPreviewOverlay
     public void Close()
     {
         StopGlide();
-        _window.Close();
+        _window.Dispose();
     }
 
     private void Jump(Rect r)
@@ -122,15 +118,15 @@ internal sealed class PreviewOverlay : IPreviewOverlay
         Draw(r);
     }
 
-    /// <summary>Positions the rectangle (physical screen pixels) inside the display-sized window.</summary>
+    /// <summary>Moves the window onto <paramref name="r"/> (physical screen pixels) and paints the rectangle.</summary>
     private void Draw(Rect r)
     {
         _current = r;
-        if (_display is not { } d) return;
-        Canvas.SetLeft(_border, (r.Left - d.Left) / _scale);
-        Canvas.SetTop(_border, (r.Top - d.Top) / _scale);
-        _border.Width = r.Width / _scale;
-        _border.Height = r.Height / _scale;
+        var radius = CornerRadius * _scale;
+        var border = Math.Max(1, Math.Round(BorderWidth * _scale));
+        var (fill, stroke) = (_fill, _stroke);
+        _window.Render(r, (pixels, width, height, stride) =>
+            ShapeRaster.RoundedRectangle(pixels, width, height, stride, radius, border, fill, stroke));
 
         // Where the rectangle is, in physical pixels, for the smoke test.
         _window.SetProperty("Loop.Preview.Left", r.Left);
@@ -139,17 +135,39 @@ internal sealed class PreviewOverlay : IPreviewOverlay
         _window.SetProperty("Loop.Preview.Height", r.Height);
     }
 
-    private void OnRendering(object? sender, EventArgs e)
+    /// <returns>Whether to keep gliding.</returns>
+    private bool OnFrame(TimeSpan now)
     {
-        var progress = RectTween.Progress(_clock.Elapsed, _animation.Duration, _animation.Easing);
+        var progress = RectTween.Progress(now - _glideStart, _animation.Duration, _animation.Easing);
         Draw(RectTween.At(_from, _to, progress));
-        if (progress >= 1) StopGlide();
+        if (progress < 1) return true;
+        _gliding = false;
+        return false;
     }
 
     private void StopGlide()
     {
         if (!_gliding) return;
         _gliding = false;
-        CompositionTarget.Rendering -= OnRendering;
+        ++_glideGeneration;
     }
+
+    /// <summary>Physical pixels per DIP on the display with these bounds.</summary>
+    private static double ScaleOf(Rect display)
+    {
+        var r = new RECT { Left = display.Left, Top = display.Top, Right = display.Right, Bottom = display.Bottom };
+        var monitor = MonitorFromRect(ref r, MONITOR_DEFAULTTONEAREST);
+        return GetDpiForMonitor(monitor, 0, out var dpi, out _) == 0 && dpi > 0 ? dpi / 96.0 : 1.0;
+    }
+
+    private const uint MONITOR_DEFAULTTONEAREST = 2;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr MonitorFromRect(ref RECT rect, uint flags);
+
+    [DllImport("shcore.dll")]
+    private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
 }

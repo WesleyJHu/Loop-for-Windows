@@ -214,14 +214,20 @@ public sealed class GesturePlanner
         return result;
     }
 
-    /// <summary>Ends the activation without applying anything, restoring the window's cycle state.</summary>
+    /// <summary>
+    /// Ends the activation without applying anything, restoring the window's cycle state. The next
+    /// layout starts its cycle over, as if this activation never happened.
+    /// </summary>
     public void Cancel()
     {
         if (!IsActive) return;
         _session.Cycles.Restore(Window, _savedEntry);
-        _session.EndGesture();
+        _session.RestartCycle();
         Reset();
     }
+
+    /// <summary>A new trigger activation begins: its first layout starts the size cycle over.</summary>
+    public void RestartCycle() => _session.RestartCycle();
 
     /// <summary>After applying a finished plan, records where the window really landed.</summary>
     public void ReportLanded(nint window, PlannedAction applied, Rect landed)

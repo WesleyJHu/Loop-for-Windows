@@ -186,6 +186,9 @@ public sealed class LoopService : IDisposable
 
         if (_controller.IsTriggerActive && !wasActive)
         {
+            // Sizes cycle only within one hold: Right, release, Right gives the right half again.
+            Post(() => _windows.RestartCycle());
+
             // The keyboard trigger takes over from a menu the mouse opened (its release would
             // otherwise commit the mouse's preview).
             if (_mouse.CancelMenu()) Post(Cancel);
@@ -259,6 +262,7 @@ public sealed class LoopService : IDisposable
         }
 
         _mouseAction = null;
+        _windows.RestartCycle(); // like a trigger press: the wheel cycles from the first size
         _mouseTarget = byKeyboard ? WindowManager.GetTargetWindow() : WindowManager.GetWindowAt(x, y);
         if (_mouseTarget == IntPtr.Zero)
         {

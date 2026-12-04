@@ -258,7 +258,7 @@ try {
     Check 'Left x3 in one hold -> 2/3' (Expect-Layout 'LeftHalf' $work (2.0 / 3))
     Focus-Target; Hold-Trigger; Tap @($VK.Left); Tap @($VK.Esc); Release-Trigger
     Send-Chord @($VK.Left)
-    Check 'cycle continues after Esc -> 1/2' (Expect-Layout 'LeftHalf' $work)
+    Check 'new hold after Esc starts over -> 1/2' (Expect-Layout 'LeftHalf' $work)
 
     # ---- Centering chords ----------------------------------------------------------------------
     Send-Chord @($VK.Up, $VK.Left)
@@ -274,21 +274,30 @@ try {
     Send-Chord @($VK.C)
     Check 'C keeps size' (Expect-Layout 'CenterQuarter' $work)
 
-    # ---- Cycling across activations -------------------------------------------------------------
+    # ---- Cycling: sizes cycle while the trigger is held, and start over with each new hold ------
     foreach ($seq in @(@{ Keys = @($VK.Left); Action = 'LeftHalf'; Name = 'Left' },
                        @{ Keys = @($VK.Down); Action = 'BottomHalf'; Name = 'Down' },
                        @{ Keys = @($VK.Up, $VK.Right); Action = 'TopRight'; Name = 'Up+Right' },
                        @{ Keys = @($VK.Left, $VK.Right, $VK.Up, $VK.Down); Action = 'CenterQuarter'; Name = 'All four' })) {
         Send-Chord @($VK.Enter)
+        Focus-Target; Hold-Trigger
         $i = 0
         foreach ($f in @(0.5, (1.0 / 3), (2.0 / 3), 0.5)) {
-            Send-Chord $seq.Keys
+            Tap $seq.Keys
+            Start-Sleep -Milliseconds 300   # let the preview finish gliding
             $i++
-            Check ("{0} press {1} ({2:0.##})" -f $seq.Name, $i, $f) (Expect-Layout $seq.Action $work $f)
+            Check ("{0} press {1} in one hold ({2:0.##})" -f $seq.Name, $i, $f) (Inset (Expect-Layout $seq.Action $work $f)) ([LoopSmoke]::Preview((Get-Overlay)))
         }
+        Tap $seq.Keys                       # 1/3 when released
+        Release-Trigger
+        Check ("{0} released at 1/3" -f $seq.Name) (Expect-Layout $seq.Action $work (1.0 / 3))
+        Send-Chord $seq.Keys
+        Check ("{0} new hold starts over (0.5)" -f $seq.Name) (Expect-Layout $seq.Action $work 0.5)
+        Send-Chord $seq.Keys
+        Check ("{0} and again (0.5)" -f $seq.Name) (Expect-Layout $seq.Action $work 0.5)
     }
 
-    Send-Chord @($VK.Left); Send-Chord @($VK.Left)          # now at 1/3
+    Focus-Target; Hold-Trigger; Tap @($VK.Left); Tap @($VK.Left); Release-Trigger   # now at 1/3
     [LoopSmoke]::SetWindowPos($h, [IntPtr]::Zero, 400, 300, 700, 500, 0x14) | Out-Null; Start-Sleep -Milliseconds 200
     Send-Chord @($VK.Left)
     Check 'Left after manual move -> 1/2' (Expect-Layout 'LeftHalf' $work)
@@ -444,6 +453,11 @@ try {
     Release-Trigger
     Send-Chord @($VK.Down, $VK.Right)
     Check 'instant: corner with gap' (With-Gap (Expect-Layout 'BottomRight' $work) $work 10)
+    Focus-Target; Hold-Trigger; Tap @($VK.Right); Tap @($VK.Right)
+    Check 'instant: Right twice in one hold -> 1/3' (With-Gap (Expect-Layout 'RightHalf' $work (1.0 / 3)) $work 10)
+    Release-Trigger
+    Send-Chord @($VK.Right)
+    Check 'instant: new hold starts over -> 1/2' (With-Gap (Expect-Layout 'RightHalf' $work) $work 10)
 
     # ============================ Rebound key + excluded app ======================================
     Start-Loop @{ ActionKeys = @{ Maximize = 'Space' } }

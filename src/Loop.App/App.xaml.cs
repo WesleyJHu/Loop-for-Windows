@@ -1,5 +1,7 @@
 ﻿using System;
+using System.Diagnostics;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
 using Loop.Core.Settings;
@@ -15,6 +17,15 @@ public partial class App : Application
     /// <summary>Marks a start that replaces the running Loop (to gain or drop administrator rights).</summary>
     private const string RestartedArg = "--restarted";
 
+    /// <summary>
+    /// Starts Loop as just its settings window (for the running Loop, which starts it), followed by
+    /// the settings file's path. See <see cref="OpenSettings"/> for why the window has its own process.
+    /// </summary>
+    private const string SettingsWindowArg = "--settings-window";
+
+    /// <summary>What the settings process writes to its standard output after saving.</summary>
+    private const string SettingsSavedMessage = "saved";
+
     private EventWaitHandle? _openSettingsSignal;
     private RegisteredWaitHandle? _openSettingsWait;
 
@@ -26,10 +37,11 @@ public partial class App : Application
 
     private Mutex? _singleInstance;
     private LoopService? _loop;
+    private FrameTicker? _ticker;
     private PreviewOverlay? _overlay;
     private DirectionIndicator? _indicator;
     private TrayIcon? _tray;
-    private SettingsWindow? _settingsWindow;
+    private Process? _settingsProcess;
     private string _settingsPath = SettingsStore.DefaultPath;
 
     private static string ExePath => Environment.ProcessPath ?? throw new InvalidOperationException("Unknown executable path.");
@@ -37,6 +49,13 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+
+        var settingsWindowAt = Array.FindIndex(e.Args, a => string.Equals(a, SettingsWindowArg, StringComparison.OrdinalIgnoreCase));
+        if (settingsWindowAt >= 0)
+        {
+            RunSettingsWindow(settingsWindowAt + 1 < e.Args.Length ? e.Args[settingsWindowAt + 1] : SettingsStore.DefaultPath);
+            return;
+        }
 
         _singleInstance = AcquireSingleInstance(TimeSpan.Zero);
         if (_singleInstance is null)
@@ -80,10 +99,9 @@ public partial class App : Application
 
         try
         {
-            _overlay = new PreviewOverlay(settings.PreviewColor);
-            _indicator = new DirectionIndicator(settings.PreviewColor);
-            _overlay.Prewarm();
-            _indicator.Prewarm();
+            _ticker = new FrameTicker(Dispatcher);
+            _overlay = new PreviewOverlay(settings.PreviewColor, _ticker);
+            _indicator = new DirectionIndicator(settings.PreviewColor, _ticker);
             ApplyVisualSettings(settings);
             _loop = new LoopService(settings, _overlay, _indicator);
             _loop.Start();
@@ -116,29 +134,92 @@ public partial class App : Application
             _tray?.ShowWarning(startupProblem);
     }
 
+    /// <summary>
+    /// Shows the settings window, in a process of its own that exits when the window closes.
+    /// It's a WPF window, and the first WPF window a process shows loads Direct3D 9 and the GPU's
+    /// driver into it for good (see <see cref="LayeredWindow"/>), which would stop hybrid-graphics
+    /// laptops from switching GPUs for as long as Loop runs. In its own process it only does that
+    /// while it's open, like any other app.
+    /// </summary>
     private void OpenSettings()
     {
         if (_loop is null) return;
-        if (_settingsWindow is not null)
+        if (_settingsProcess is { HasExited: false } running)
         {
-            _settingsWindow.Activate();
+            BringToFront(running);
             return;
         }
 
-        var settings = _loop.Settings;
-        _settingsWindow = new SettingsWindow(settings, settings.LaunchAtStartup ?? StartupRegistration.IsEnabled(), Elevation.IsElevated);
-        _settingsWindow.Saved += OnSettingsSaved;
-        _settingsWindow.Closed += (_, _) => _settingsWindow = null;
-        _settingsWindow.Show();
-        _settingsWindow.Activate();
+        var start = new ProcessStartInfo(ExePath)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            ArgumentList = { SettingsWindowArg, _settingsPath },
+        };
+        Process process;
+        try
+        {
+            process = Process.Start(start) ?? throw new InvalidOperationException("The process didn't start.");
+        }
+        catch (Exception ex)
+        {
+            _tray?.ShowWarning($"Couldn't open the settings: {ex.Message}");
+            return;
+        }
+        AllowSetForegroundWindow(process.Id); // let it come to the front, as we were asked to show it
+        process.OutputDataReceived += (_, line) =>
+        {
+            if (line.Data == SettingsSavedMessage) Dispatcher.BeginInvoke(OnSettingsSaved);
+        };
+        process.EnableRaisingEvents = true;
+        process.Exited += (_, _) => Dispatcher.BeginInvoke(() =>
+        {
+            if (ReferenceEquals(_settingsProcess, process)) _settingsProcess = null;
+            process.Dispose();
+        });
+        process.BeginOutputReadLine();
+        _settingsProcess = process;
     }
 
-    private void OnSettingsSaved(LoopSettings settings, bool launchAtStartup)
+    private static void BringToFront(Process process)
     {
-        settings.LaunchAtStartup = launchAtStartup;
+        process.Refresh();
+        var hwnd = process.MainWindowHandle;
+        if (hwnd == IntPtr.Zero) return;
+        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+        SetForegroundWindow(hwnd);
+    }
 
-        // Throws on failure; the settings window shows the message and stays open.
-        SettingsStore.Save(_settingsPath, settings);
+    /// <summary>
+    /// Runs this process as just the settings window: saves to <paramref name="settingsPath"/>,
+    /// tells the Loop that started it (on standard output), and exits when the window closes.
+    /// </summary>
+    private void RunSettingsWindow(string settingsPath)
+    {
+        var (settings, _) = SettingsStore.Load(settingsPath);
+        var window = new SettingsWindow(settings, settings.LaunchAtStartup ?? StartupRegistration.IsEnabled(), Elevation.IsElevated);
+        window.Saved += (saved, launchAtStartup) =>
+        {
+            saved.LaunchAtStartup = launchAtStartup;
+            SettingsStore.Save(settingsPath, saved); // throws on failure; the window shows the message and stays open
+            Console.Out.WriteLine(SettingsSavedMessage);
+            Console.Out.Flush();
+        };
+        window.Closed += (_, _) => Shutdown();
+        window.Show();
+        window.Activate();
+    }
+
+    /// <summary>The settings process saved new settings: load and apply them.</summary>
+    private void OnSettingsSaved()
+    {
+        if (_loop is null) return;
+        var (settings, problem) = SettingsStore.Load(_settingsPath);
+        if (problem is not null)
+        {
+            _tray?.ShowWarning(problem);
+            return;
+        }
 
         if (settings.RunAsAdministrator && !Elevation.IsElevated)
         {
@@ -198,6 +279,7 @@ public partial class App : Application
         try
         {
             using var signal = EventWaitHandle.OpenExisting(OpenSettingsEventName);
+            AllowSetForegroundWindow(ASFW_ANY); // so the running Loop can bring its settings to the front
             return signal.Set();
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or WaitHandleCannotBeOpenedException)
@@ -244,11 +326,13 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _openSettingsWait?.Unregister(null);
+        if (_settingsProcess is { HasExited: false } settingsProcess) settingsProcess.CloseMainWindow();
         _openSettingsSignal?.Dispose();
         _tray?.Dispose();
         _loop?.Dispose();
         _overlay?.Close();
         _indicator?.Close();
+        _ticker?.Dispose();
         if (_singleInstance is not null)
         {
             try { _singleInstance.ReleaseMutex(); } catch (ApplicationException) { /* not owned */ }
@@ -256,4 +340,11 @@ public partial class App : Application
         }
         base.OnExit(e);
     }
+
+    private const int ASFW_ANY = -1, SW_RESTORE = 9;
+
+    [DllImport("user32.dll")] private static extern bool AllowSetForegroundWindow(int processId);
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int cmd);
 }

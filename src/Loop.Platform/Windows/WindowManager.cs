@@ -125,6 +125,9 @@ public sealed class WindowManager
 
     public void CancelPreview() => _planner.Cancel();
 
+    /// <summary>A new activation (trigger pressed, mouse menu opened): sizes cycle afresh from the first.</summary>
+    public void RestartCycle() => _planner.RestartCycle();
+
     /// <summary>Applies <paramref name="action"/> to the foreground window immediately.</summary>
     public bool ApplyNow(WindowAction action, bool newGesture)
     {

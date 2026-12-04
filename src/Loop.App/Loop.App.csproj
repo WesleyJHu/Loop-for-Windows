@@ -17,6 +17,8 @@
     <!-- WFAC010 targets WinForms apps; for WPF the manifest is the right place to declare
          Per-Monitor V2 DPI awareness (it must be set before any window is created). -->
     <NoWarn>$(NoWarn);WFAC010</NoWarn>
+    <!-- LayeredWindow draws straight into its bitmap's memory. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>

@@ -21,6 +21,9 @@ public readonly record struct LayoutPlan(Rect Target, WindowAction? Layout, int 
 /// it was when the gesture began: Center keeps the original size (not the half the first key gave
 /// it), and cycling compares with the layout from before the gesture, so a chord whose keys land
 /// slower than the grace period still cycles on its next press.
+///
+/// Sizes only cycle while the trigger stays held: each activation starts over at the first size
+/// (see <see cref="RestartCycle"/>), so Right, release, Right gives the right half both times.
 /// </summary>
 public sealed class LayoutSession
 {
@@ -28,6 +31,7 @@ public sealed class LayoutSession
     private nint _gestureWindow;
     private Rect _gestureOrigin;
     private CycleTracker.Entry? _gestureBase;
+    private bool _restartCycle;
 
     /// <param name="cycles">Cycle state (sizes to cycle through).</param>
     /// <param name="gap">Pixels between tiled windows and screen edges.</param>
@@ -61,11 +65,12 @@ public sealed class LayoutSession
     /// <param name="workArea">The work area of the window's monitor.</param>
     public LayoutPlan PlanLayout(nint window, WindowAction action, bool newGesture, Rect visible, Rect workArea)
     {
-        if (newGesture || window != _gestureWindow)
+        if (newGesture || window != _gestureWindow || _restartCycle)
         {
             _gestureWindow = window;
             _gestureOrigin = visible;
-            _gestureBase = _cycles.Current(window, visible);
+            _gestureBase = _restartCycle ? null : _cycles.Current(window, visible);
+            _restartCycle = false;
         }
 
         var index = _cycles.NextIndex(_gestureBase, action);
@@ -100,6 +105,17 @@ public sealed class LayoutSession
 
     /// <summary>Ends the current gesture, so the next action starts a new one.</summary>
     public void EndGesture() => _gestureWindow = 0;
+
+    /// <summary>
+    /// Makes the next layout start its size cycle over at the first size, even if the window is
+    /// already in that layout. Called when the trigger is pressed (a new activation) and when a
+    /// preview is cancelled. The window's layout is still remembered (display moves keep it).
+    /// </summary>
+    public void RestartCycle()
+    {
+        _restartCycle = true;
+        EndGesture();
+    }
 
     /// <summary>Forgets a window's layout (e.g. after minimizing it).</summary>
     public void Forget(nint window)

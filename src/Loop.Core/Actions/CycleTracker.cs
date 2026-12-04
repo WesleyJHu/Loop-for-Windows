@@ -5,7 +5,8 @@ namespace Loop.Core.Actions;
 /// <summary>
 /// Remembers, per window, the last layout Loop applied, so that repeating an action cycles through
 /// sizes (1/2, then 1/3, then 2/3, then back to 1/2). The cycle resets when the user moves or resizes
-/// the window themselves, which is detected by the window no longer being where Loop put it.
+/// the window themselves, which is detected by the window no longer being where Loop put it, and with
+/// every new trigger activation (see <see cref="LayoutSession.RestartCycle"/>).
 /// </summary>
 public sealed class CycleTracker
 {
